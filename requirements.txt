@@ -1,0 +1,6 @@
+streamlit>=1.40
+requests
+pandas
+openpyxl
+sqlalchemy>=2.0
+psycopg[binary]>=3.1
