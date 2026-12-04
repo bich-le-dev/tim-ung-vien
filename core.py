@@ -107,7 +107,11 @@ def heuristic_criteria(jd, notes):
     titles = []
     for l in cand_lines:
         for m in TITLE_RE.finditer(l):
-            t = re.sub(r"\s+", " ", SENIORITY.sub(" ", m.group(1))).strip(" -–:/")
+            t = re.sub(r"^((senior|sr\.?|junior|jr\.?|mid|middle|principal|staff|head of|chief|the|a|an|our|we|are|"
+                       r"looking|for|hiring|job|title|position|role|current|experienced?|leading|lead of)\s+)+", "",
+                       m.group(1).strip(), flags=re.I).strip(" -–:/")
+            if re.search(r"\b(not required|years?|experience)\b", l, re.I) and l is not lines[0]:
+                continue
             if 1 <= len(t.split()) <= 4 and t.lower() not in [x.lower() for x in titles]:
                 titles.append(t.title() if t.islower() else t)
     tl = " ".join(titles).lower() + " " + low[:400]
@@ -136,10 +140,20 @@ def heuristic_criteria(jd, notes):
         hits = [(min(m.start() for a in s.split("/") for m in [term_re(a).search(t)] if m), s)
                 for s in SKILLS if has(t, s.split("/"))]
         return [s for _, s in sorted(hits)]
-    req_sk = [x for x in found_in(req_text) if x not in DOMAIN]
+    groups_ = []
+    for line in req_text.splitlines():
+        sk = [x for x in found_in(line) if x not in DOMAIN]
+        if not sk:
+            continue
+        if len(sk) > 1 and re.search(r"\bor\b|\bhoặc\b|/|any of|one of", line, re.I):
+            groups_.append("/".join(dict.fromkeys(a for x in sk for a in x.split("/"))))   # 1 nhóm "hoặc"
+        else:
+            groups_ += sk
+    req_sk = list(dict.fromkeys(groups_))
     all_sk = found_in(jd)
     must = req_sk[:3] if req_sk else [x for x in all_sk if x not in DOMAIN][:2]
-    nice = [s for s in all_sk if s not in must][:6]
+    in_must = {a for g in must for a in g.split("/")}
+    nice = [s for s in all_sk if s not in must and not set(s.split("/")) <= in_must][:6]
     nice += [s for s in found_in(notes) if s not in must and s not in nice]
     excl = list(DEFAULT_EXCLUDE)
     for m in re.finditer(r"(?:không lấy|không|ko|loại|exclude|no)\s+([a-zA-Z][\w .-]{2,25})", notes, re.I):
@@ -189,22 +203,117 @@ def normalize_crit(c):
 
 
 # ------------------------------------------------------------------- AI ------
-def gemini(prompt):
-    last = None
-    for model in [_state["gem_model"]] + GEMINI_MODELS:
-        if not model:
-            continue
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                          params={"key": GEMINI_KEY}, timeout=120,
-                          json={"contents": [{"parts": [{"text": prompt}]}],
-                                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}})
-        if r.status_code == 404:
-            last = r
-            continue
+def _vernum(name):
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+    return float(m.group(1)) if m else 0
+
+
+def gemini_models():
+    """Hỏi Google danh sách model đang hoạt động với key này, ưu tiên bản Flash mới nhất (ổn định)."""
+    if _state.get("models"):
+        return _state["models"]
+    found = []
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models", timeout=30,
+                         params={"key": GEMINI_KEY, "pageSize": 200})
         r.raise_for_status()
+        for m in r.json().get("models", []):
+            n = m.get("name", "").split("/")[-1]
+            if "generateContent" not in m.get("supportedGenerationMethods", []) or "flash" not in n:
+                continue
+            if any(x in n for x in ["tts", "live", "audio", "image", "embedding", "robotics", "omni", "exp",
+                                    "thinking", "translate"]):
+                continue
+            found.append(n)
+    except Exception as e:
+        _state["last_error"] = f"Không lấy được danh sách model: {e}"
+    stable = sorted([n for n in found if "preview" not in n and "lite" not in n], key=_vernum, reverse=True)[:2]
+    lite = sorted([n for n in found if "preview" not in n and "lite" in n], key=_vernum, reverse=True)[:2]
+    prev = sorted([n for n in found if "preview" in n], key=_vernum, reverse=True)
+    _state["models"] = list(dict.fromkeys([m for m in GEMINI_MODELS[:1] if get("GEMINI_MODEL")] + stable + lite + prev
+                                          + ["gemini-flash-latest", "gemini-2.5-flash"]))
+    return _state["models"]
+
+
+def _text_of(resp):
+    parts = resp["candidates"][0]["content"]["parts"]
+    txt = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    txt = re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip()
+    return json.loads(txt)
+
+
+def gemini(prompt):
+    """Gọi Gemini nhanh: tối đa ~4 model, mỗi lần chờ tối đa 60 giây, model lỗi thì bỏ qua cho các lần sau."""
+    import time
+    last = None
+    bad = _state.setdefault("bad_models", set())
+    start = time.time()
+    tried = 0
+    for model in dict.fromkeys([_state["gem_model"]] + gemini_models()):
+        if not model or model in bad:
+            continue
+        if tried >= 4 or time.time() - start > 120:
+            break
+        tried += 1
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              params={"key": GEMINI_KEY}, timeout=60,
+                              json={"contents": [{"parts": [{"text": prompt}]}],
+                                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2,
+                                                         "thinkingConfig": {"thinkingBudget": 0}}})
+        except requests.RequestException as e:
+            last = f"{model}: không phản hồi ({e.__class__.__name__})"
+            continue
+        if r.status_code == 400 and "thinking" in r.text.lower():   # model không hỗ trợ tắt "suy nghĩ" -> gọi lại thường
+            try:
+                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                  params={"key": GEMINI_KEY}, timeout=60,
+                                  json={"contents": [{"parts": [{"text": prompt}]}],
+                                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}})
+            except requests.RequestException as e:
+                last = f"{model}: không phản hồi ({e.__class__.__name__})"
+                continue
+        if r.status_code == 429:                                # hết lượt miễn phí của model này -> thử model khác
+            last = f"{model}: hết lượt miễn phí (429)"
+            time.sleep(2)
+            continue
+        if r.status_code >= 400:
+            last = f"{model}: lỗi {r.status_code} {r.text[:200]}"
+            if r.status_code in (400, 403, 404):                # model không dùng được -> bỏ hẳn
+                bad.add(model)
+            continue
+        try:
+            out = _text_of(r.json())
+        except Exception as e:
+            last = f"{model}: trả lời không đọc được ({e})"
+            continue
         _state["gem_model"] = model
-        return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-    last.raise_for_status()
+        _state["last_error"] = ""
+        return out
+    _state["last_error"] = last or "Không có model Gemini nào dùng được"
+    raise RuntimeError(_state["last_error"])
+
+
+def ai_status():
+    """Dùng cho nút Kiểm tra AI."""
+    if not GEMINI_KEY:
+        return False, "Chưa có GEMINI_API_KEY"
+    try:
+        r = gemini('Trả JSON {"ok": true}')
+        return bool(r.get("ok")), f"AI hoạt động · model {_state['gem_model']}"
+    except Exception as e:
+        return False, str(e)
+
+
+def ai_more_companies(crit, n=15):
+    try:
+        r = gemini(f"""Liệt kê thêm {n} công ty KHÁC (không trùng danh sách đã có) ở {crit['countries']} nơi người làm
+{crit['titles'][:3]} với kỹ năng {crit['must']} hay làm việc (startup, công ty tech, outsourcing lớn, ngân hàng số…).
+Đã có: {crit.get('companies', [])}. Trả JSON {{"companies": ["..."]}} – tên ngắn như trên LinkedIn.""")
+        have = {c.lower() for c in crit.get("companies", [])}
+        return [c for c in r.get("companies", []) if c and c.lower() not in have][:n]
+    except Exception:
+        return []
 
 
 def understand(jd, notes):
@@ -229,7 +338,8 @@ GHI CHÚ:
         except Exception:
             pass
     c = heuristic_criteria(jd, notes)
-    return normalize_crit(c), (c["titles"][0] if c["titles"] else "Job mới")
+    first = next((l.strip() for l in jd.splitlines() if l.strip()), "")
+    return normalize_crit(c), (first[:60] if 3 <= len(first) <= 80 else (c["titles"][0] if c["titles"] else "Job mới"))
 
 
 def refine(crit, feedback, jd):
@@ -275,9 +385,12 @@ GHI CHÚ: {notes[-2500:]}
 TIÊU CHÍ: {json.dumps(crit, ensure_ascii=False)}
 {ex}
 ỨNG VIÊN: {json.dumps(payload, ensure_ascii=False)}""")
+            if isinstance(res, dict):
+                res = res.get("items") or res.get("ung_vien") or next((v for v in res.values() if isinstance(v, list)), [])
             for x in res:
                 scores[str(x["id"])] = (int(x.get("diem", 0)), x.get("ly_do", ""))
-        except Exception:
+        except Exception as e:
+            _state["last_error"] = str(e)
             continue
     return scores
 
@@ -529,7 +642,7 @@ def rule_score(row, c):
 
 
 # -------------------------------------------------------------- chạy tìm ----
-def run_search(crit, jd, notes, opts, say=print, skip=frozenset(), pool=None, examples=None):
+def run_search(crit, jd, notes, opts, say=print, skip=frozenset(), pool=None, examples=None, used_q=None):
     """opts: target, budget, github. pool: DataFrame ứng viên từ các job khác (kho cũ)."""
     found = {}
 
@@ -559,33 +672,53 @@ def run_search(crit, jd, notes, opts, say=print, skip=frozenset(), pool=None, ex
                 add(rec)
         if len(found) > n0:
             say(f"📦 Kho cũ: {len(found) - n0} người hợp từ các job trước")
+    used_q = used_q if used_q is not None else set()     # (câu, trang) đã chạy ở các lần trước
     used, errors = 0, 0
+
+    def run_queries(qs, label=""):
+        nonlocal used, errors
+        if label:
+            say(label + f" (đang có {len(found)} người mới)")
+        for q, gl in qs:
+            if len(found) >= target or used >= budget or errors >= 3:
+                return
+            for page in range(1, 6):
+                if used >= budget or len(found) >= target:
+                    return
+                if f"{q}|{page}" in used_q:
+                    continue
+                used += 1
+                try:
+                    items = serper_search(q, gl, page)
+                except Exception as e:
+                    errors += 1
+                    say(f"⚠️ Lỗi Google/Serper: {e}")
+                    break
+                used_q.add(f"{q}|{page}")
+                for it in items:
+                    rec = parse_linkedin(it)
+                    if rec:
+                        add(rec)
+                if len(items) < 10:                            # hết kết quả -> đánh dấu các trang sau
+                    used_q.update(f"{q}|{p}" for p in range(page + 1, 6))
+                    break
+
     if SERPER_KEY:
+        labels = ["", "🏢 Tìm theo công ty mục tiêu", "↘️ Nới tiêu chí: chỉ kỹ năng chính", "↘️ Nới tiêu chí: chỉ chức danh"]
         for level, tier in enumerate(build_tiers(crit)):
             if len(found) >= target or used >= budget:
                 break
-            if level:
-                say(["", "🏢 Tìm thêm theo công ty mục tiêu", "↘️ Nới tiêu chí: chỉ kỹ năng chính", "↘️ Nới tiêu chí: chỉ chức danh"][level] + f" (đang có {len(found)} người)")
-            for q, gl in tier:
-                if len(found) >= target or used >= budget or errors >= 3:
-                    break
-                for page in (1, 2):
-                    if used >= budget:
-                        break
-                    used += 1
-                    try:
-                        items = serper_search(q, gl, page)
-                    except Exception as e:
-                        errors += 1
-                        say(f"⚠️ Lỗi Google/Serper: {e}")
-                        break
-                    for it in items:
-                        rec = parse_linkedin(it)
-                        if rec:
-                            add(rec)
-                    if len(items) < 10:
-                        break
-        say(f"🔍 Google X-ray: {used} lượt · tổng {len(found)} người")
+            run_queries(tier, labels[level])
+        rounds = 0
+        while len(found) < target and used < budget and GEMINI_KEY and rounds < 2:
+            rounds += 1
+            new = ai_more_companies(crit)
+            if not new:
+                break
+            crit["companies"] = crit.get("companies", []) + new
+            say(f"🧠 AI gợi ý thêm {len(new)} công ty mới: {', '.join(new[:6])}…")
+            run_queries(build_tiers({**crit, "companies": new})[1])
+        say(f"🔍 Google X-ray: {used} lượt mới · {len(found)} người MỚI")
     langs = sorted({GH_LANG[a.lower()] for g in crit["must"] for a in g.split("/") if a.lower() in GH_LANG})[:2]
     if opts.get("github", True) and langs:
         logins = []
@@ -617,6 +750,10 @@ def run_search(crit, jd, notes, opts, say=print, skip=frozenset(), pool=None, ex
     if GEMINI_KEY:
         say("🤖 AI đang chấm điểm…")
         ai = ai_rank(df, crit, jd, notes, examples or {}, top=opts.get("ai_top", 60))
+        if not ai:
+            say(f"⚠️ AI chưa chấm được điểm: {_state.get('last_error') or 'không rõ lỗi'}")
+        else:
+            say(f"✅ AI đã chấm {len(ai)} người (model {_state['gem_model']})")
         df["ai_score"] = [ai.get(str(k), (None, ""))[0] for k in df["key"]]
         df["ai_note"] = [ai.get(str(k), (None, ""))[1] for k in df["key"]]
     return df

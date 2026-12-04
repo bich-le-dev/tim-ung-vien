@@ -174,28 +174,215 @@ def examples_for(job_id):
     return {"ok": ok, "no": no}
 
 
+def rescore_waiting(job, say=None, ai=True):
+    """Chấm lại (luật + AI) toàn bộ người đang chờ duyệt theo tiêu chí hiện tại."""
+    crit = job["crit"]
+    notes_all = job["notes"] + "".join(f"\nYêu cầu chỉnh {i + 1}: {h}" for i, h in enumerate(job["history"]))
+    old = store.get_cands(job["id"], stages=["Mới"])
+    if old.empty:
+        return 0
+    sc = old.apply(lambda r: core.rule_score(r, crit), axis=1, result_type="expand")
+    old = old.assign(score=sc[0], skills_hit=sc[1], skills_miss=sc[2]).sort_values("score", ascending=False)
+    n = 0
+    if ai and core.GEMINI_KEY:
+        res = core.ai_rank(old, crit, job["jd"], notes_all, examples_for(job["id"]), top=100)
+        n = len(res)
+        old["ai_score"] = [res.get(str(k), (s_, ""))[0] for k, s_ in zip(old["key"], old["ai_score"])]
+        old["ai_note"] = [res.get(str(k), (None, t))[1] for k, t in zip(old["key"], old["ai_note"])]
+        if say:
+            say(f"✅ AI đã chấm {n} người" if n else f"⚠️ AI chưa chấm được: {core._state.get('last_error')}")
+    store.save_candidates(job["id"], old)
+    return n
+
+
 def do_search(job, say, opts):
     crit = job["crit"]
     notes_all = job["notes"] + "".join(f"\nYêu cầu chỉnh {i + 1}: {h}" for i, h in enumerate(job["history"]))
-    mine = store.get_cands(job["id"])
-    skip = set(mine[mine["stage"] != "Mới"]["key"]) | store.dnc_keys() if not mine.empty else store.dnc_keys()
+    skip = store.existing_keys(job["id"]) | store.dnc_keys()      # bỏ qua MỌI người đã có trong job -> chỉ tìm người mới
     pool = store.get_cands()
     pool = pool[(pool["job_id"] != job["id"])] if not pool.empty else None
+    try:
+        used_q = set(json.loads(store.get_setting(f"usedq_{job['id']}") or "[]"))
+    except Exception:
+        used_q = set()
+    n_comp = len(crit.get("companies", []))
     df = core.run_search(crit, job["jd"], notes_all, opts, say=say, skip=frozenset(skip), pool=pool,
-                         examples=examples_for(job["id"]))
-    # chấm lại những người "Mới" cũ không xuất hiện lần này, theo tiêu chí mới
-    old = mine[(mine["stage"] == "Mới") & (~mine["key"].isin(df["key"] if not df.empty else []))] if not mine.empty else mine
-    if not old.empty:
-        sc = old.apply(lambda r: core.rule_score(r, crit), axis=1, result_type="expand")
-        old = old.assign(score=sc[0], skills_hit=sc[1], skills_miss=sc[2])
-        if core.GEMINI_KEY:
-            ai = core.ai_rank(old.sort_values("score", ascending=False), crit, job["jd"], notes_all,
-                              examples_for(job["id"]), top=40)
-            old["ai_score"] = [ai.get(str(k), (r, ""))[0] for k, r in zip(old["key"], old["ai_score"])]
-            old["ai_note"] = [ai.get(str(k), (None, n))[1] for k, n in zip(old["key"], old["ai_note"])]
-        store.save_candidates(job["id"], old)
+                         examples=examples_for(job["id"]), used_q=used_q)
+    store.set_setting(f"usedq_{job['id']}", json.dumps(sorted(used_q)[-3000:], ensure_ascii=False))
+    if len(crit.get("companies", [])) != n_comp:
+        store.update_job(job["id"], crit=crit)
     n = store.save_candidates(job["id"], df) if not df.empty else 0
-    say(f"✅ Thêm {n} người mới vào danh sách chờ duyệt")
+    if n:
+        say(f"✅ Thêm {n} người MỚI vào danh sách chờ duyệt")
+    else:
+        say("ℹ️ Không còn người mới với tiêu chí này. Gõ yêu cầu chỉnh (thêm chức danh/quốc gia, bớt kỹ năng bắt buộc) "
+            "để mở rộng tìm kiếm.")
+
+
+# ------------------------------------------------------ 💬 trợ lý AI --------
+ALLOWED_SETTINGS = {"target_week", "max_email_day", "max_connect_day", "rate_reply", "rate_interest", "rate_call",
+                    "rate_submit"}
+
+
+def load_chat(jid):
+    try:
+        return json.loads(store.get_setting(f"chat_{jid}") or "[]")
+    except Exception:
+        return []
+
+
+def save_chat(jid, msgs):
+    store.set_setting(f"chat_{jid}", json.dumps(msgs[-40:], ensure_ascii=False))
+
+
+def assistant_turn(job, text, opts, say):
+    jid = job["id"]
+    waiting = store.get_cands(jid, stages=["Mới"])
+    if not waiting.empty:
+        waiting = waiting.assign(main=waiting["ai_score"].fillna(waiting["score"])).sort_values("main", ascending=False)
+    allc = store.get_cands(jid)
+    stage_counts = allc["stage"].value_counts().to_dict() if not allc.empty else {}
+    shown = [{"id": int(r["id"]), "ten": r["name"], "chuc_danh": r["title"], "dia_diem": r["location"],
+              "diem": None if pd.isna(r["main"]) else int(r["main"]), "nhan_xet": r["ai_note"] or "",
+              "thieu": r["skills_miss"] or ""} for _, r in waiting.head(40).iterrows()] if not waiting.empty else []
+    others = [{"id": int(r["id"]), "ten": r["name"], "giai_doan": r["stage"]}
+              for _, r in allc[allc["stage"] != "Mới"].head(60).iterrows()] if not allc.empty else []
+    history = load_chat(jid)[-10:]
+    log = []
+    if core.GEMINI_KEY:
+        try:
+            r = core.gemini(f"""Bạn là trợ lý sourcing của Bích (recruiter tech ở High Five), làm việc bên trong app tuyển dụng.
+Bích nhắn tiếng Việt, có thể viết tắt. Hiểu ý và LÀM LUÔN bằng các action, rồi trả lời ngắn gọn tiếng Việt.
+Trả JSON: {{"reply": "...", "actions": [ ... ]}}
+Các action được phép:
+- {{"type":"update_criteria", "titles":[...], "must":[...], "nice":[...], "exclude":[...], "countries":[...], "companies":[...]}}
+  (chỉ ghi khoá cần đổi; giá trị là DANH SÁCH MỚI ĐẦY ĐỦ; must dạng "tên/tên khác"; countries chỉ trong {list(core.COUNTRIES)})
+- {{"type":"add_requirement", "text":"yêu cầu để AI chấm điểm, VD 'không lấy người làm outsourcing'"}}
+- {{"type":"search_more"}}  – tìm thêm người mới
+- {{"type":"rescore"}}  – AI chấm lại danh sách chờ duyệt
+- {{"type":"approve", "ids":[...]}}  – duyệt (bắt đầu tra liên hệ + sequence)
+- {{"type":"reject", "ids":[...], "reason":"..."}}  – bỏ người không hợp
+- {{"type":"set_stage", "ids":[...], "stage": một trong {store.STAGES[1:]}}}
+- {{"type":"update_message", "step":1-4, "channel":"email"|"linkedin", "subject":"(tuỳ chọn)", "body":"..."}}
+  (giữ biến {{ten}}, {{chuc_danh}}, {{vi_tri}}; lời mời LinkedIn dưới 280 ký tự; email theo khung của Bích:
+  "Bich here from High Five (www.highfive.global) — we help all tech talents connect with global companies.", đoạn ngắn
+  về vai trò, "Quick details:" gạch đầu dòng, kết "Open to a quick chat?")
+- {{"type":"setting", "key": một trong {sorted(ALLOWED_SETTINGS)}, "value": số}}
+Quy tắc: câu hỏi thì chỉ trả lời (actions rỗng). Khi Bích đổi yêu cầu về ứng viên: update_criteria và/hoặc
+add_requirement, rồi rescore; nếu Bích muốn thêm người thì search_more. Chỉ approve/reject/set_stage với id có trong dữ liệu,
+và chỉ khi Bích yêu cầu rõ. Trả lời cụ thể (nêu tên, #id, lý do) khi Bích hỏi ai hợp nhất.
+JOB: {job['name']}
+TIÊU CHÍ: {json.dumps(job['crit'], ensure_ascii=False)}
+YÊU CẦU ĐÃ GHI: {json.dumps(job['history'], ensure_ascii=False)}
+GHI CHÚ JOB: {job['notes'][:1500]}
+SỐ NGƯỜI THEO GIAI ĐOẠN: {json.dumps(stage_counts, ensure_ascii=False)}
+DANH SÁCH CHỜ DUYỆT (top 40): {json.dumps(shown, ensure_ascii=False)}
+ĐÃ DUYỆT/ĐANG LIÊN HỆ: {json.dumps(others, ensure_ascii=False)}
+LỊCH SỬ CHAT GẦN ĐÂY: {json.dumps(history, ensure_ascii=False)}
+TIN NHẮN MỚI CỦA BÍCH: {text}""")
+        except Exception as e:
+            return f"⚠️ AI đang lỗi nên mình chưa làm được: {e}. Bạn vào ⚙️ Cài đặt bấm 'Kiểm tra AI'."
+        reply, actions = r.get("reply", ""), r.get("actions") or []
+    else:      # không có AI: hiểu đơn giản như một yêu cầu chỉnh tiêu chí
+        reply = "Mình đã ghi yêu cầu và chỉnh tiêu chí (chưa có AI nên hiểu đơn giản)."
+        actions = [{"type": "update_criteria", **core.heuristic_refine(job["crit"], text)},
+                   {"type": "add_requirement", "text": text}, {"type": "rescore"}]
+    valid = set(allc["id"].astype(int)) if not allc.empty else set()
+    changed = False
+    for a in actions:
+        t = a.get("type")
+        try:
+            if t == "update_criteria":
+                crit = dict(job["crit"])
+                for k in ["titles", "must", "nice", "exclude", "countries", "companies", "extra"]:
+                    if isinstance(a.get(k), list):
+                        crit[k] = a[k]
+                crit = core.normalize_crit(crit)
+                store.update_job(jid, crit=crit)
+                changed = True
+                log.append(f"✅ Tiêu chí mới · bắt buộc: {', '.join(crit['must']) or '—'} · quốc gia: {', '.join(crit['countries'])}")
+            elif t == "add_requirement" and a.get("text"):
+                store.update_job(jid, history=store.get_job(jid)["history"] + [a["text"]])
+                changed = True
+                log.append(f"📝 Đã ghi yêu cầu: {a['text']}")
+            elif t == "search_more":
+                do_search(store.get_job(jid), say, opts)
+                log.append("🔄 Đã tìm thêm người mới (xem danh sách chờ duyệt)")
+            elif t == "rescore":
+                n = rescore_waiting(store.get_job(jid), say)
+                changed = False
+                log.append(f"🤖 Đã chấm lại {n} người")
+            elif t == "approve":
+                ids = [int(i) for i in a.get("ids", []) if int(i) in valid]
+                if ids:
+                    if store.get_setting("auto_enrich") == "1":
+                        for _, row in store.get_cands(ids=ids).iterrows():
+                            try:
+                                store.update_cand(int(row["id"]), **core.enrich_contact(row.to_dict()))
+                            except Exception:
+                                pass
+                    store.approve(ids)
+                    outreach.run_due(say=say)
+                    log.append(f"✅ Đã duyệt {len(ids)} người: " + ", ".join(f"#{i}" for i in ids))
+            elif t == "reject":
+                ids = [int(i) for i in a.get("ids", []) if int(i) in valid]
+                store.reject(ids, {i: a.get("reason", "") for i in ids})
+                if ids:
+                    log.append(f"❌ Đã bỏ {len(ids)} người" + (f" ({a.get('reason')})" if a.get("reason") else ""))
+            elif t == "set_stage" and a.get("stage") in store.STAGES:
+                ids = [int(i) for i in a.get("ids", []) if int(i) in valid]
+                for i in ids:
+                    store.set_stage(i, a["stage"])
+                if ids:
+                    log.append(f"➡️ Chuyển {len(ids)} người sang “{a['stage']}”")
+            elif t == "update_message" and a.get("body"):
+                j = store.get_job(jid)
+                role = (j["crit"].get("titles") or [j["name"]])[0]
+                seq = j["seq"] or outreach.default_sequence(role)
+                hit = False
+                for row in seq:
+                    if int(row.get("step", 0)) == int(a.get("step", 0)) and row.get("channel") == a.get("channel"):
+                        row["body"] = a["body"][:290] if row["channel"] == "linkedin" else a["body"]
+                        if a.get("subject"):
+                            row["subject"] = a["subject"]
+                        hit = True
+                if hit:
+                    store.update_job(jid, seq=seq)
+                    log.append(f"✍️ Đã sửa tin nhắn bước {a.get('step')} ({a.get('channel')})")
+            elif t == "setting" and a.get("key") in ALLOWED_SETTINGS:
+                store.set_setting(a["key"], int(float(a["value"])))
+                log.append(f"⚙️ Đã đổi {a['key']} = {a['value']}")
+        except Exception as e:
+            log.append(f"⚠️ Không làm được “{t}”: {e}")
+    if changed:      # đổi yêu cầu mà AI quên chấm lại -> tự chấm lại
+        n = rescore_waiting(store.get_job(jid), say)
+        log.append(f"🤖 Đã chấm lại {n} người theo yêu cầu mới")
+    return "\n\n".join(x for x in [reply, "\n".join(f"- {l}" for l in log)] if x)
+
+
+def chat_panel(job, opts):
+    jid = job["id"]
+    msgs = load_chat(jid)
+    with st.expander(f"💬 Trò chuyện với trợ lý AI ({len(msgs) // 2} lượt)", expanded=bool(msgs)):
+        if not msgs:
+            st.caption("Ví dụ: “Bỏ hết người làm outsourcing, phải có Kafka rồi tìm thêm 50 người” · "
+                       "“Ai hợp nhất? giải thích ngắn” · “Duyệt #12, #15” · “Viết lại lời mời kết bạn ngắn và thân thiện hơn” · "
+                       "“Chỉ lấy người ở Jakarta”")
+        for m in msgs[-20:]:
+            with st.chat_message("user" if m["role"] == "user" else "assistant"):
+                st.markdown(m["text"])
+        if msgs and st.button("🧹 Xoá cuộc trò chuyện", key=f"clr{jid}"):
+            save_chat(jid, [])
+            st.rerun()
+    text = st.chat_input("Nhắn trợ lý AI: chỉnh tiêu chí, tìm thêm, duyệt/bỏ người, sửa tin nhắn…", key=f"ci{jid}")
+    if text:
+        msgs.append({"role": "user", "text": text})
+        with st.status("Trợ lý đang làm…", expanded=True) as s:
+            ans = assistant_turn(store.get_job(jid), text, opts, st.write)
+            s.update(label="Xong", state="complete", expanded=False)
+        msgs.append({"role": "assistant", "text": ans})
+        save_chat(jid, msgs)
+        st.rerun()
 
 
 def page_search():
@@ -227,6 +414,8 @@ def page_search():
         return
 
     job = store.get_job(jid)
+    if core.GEMINI_KEY and core._state.get("last_error"):
+        st.warning(f"AI đang gặp lỗi: {core._state['last_error'][:300]} – vào ⚙️ Cài đặt bấm 'Kiểm tra AI'.")
     p, t = plan_line(jid)
     m1, m2, m3 = st.columns([1, 3, 1])
     m1.metric("🎯 Hồ sơ gửi KH tuần này", f"{p['submitted_this_week']}/{t}")
@@ -254,25 +443,20 @@ def page_search():
                 {"titles": sp(ti), "must": sp(mu), "nice": sp(ni), "extra": [], "exclude": sp(ex), "countries": co}))
             st.success("Đã lưu")
 
-    b1, b2 = st.columns([1, 3])
+    b1, b3, b2 = st.columns([1, 1, 3])
+    if b3.button("🤖 AI chấm lại", help="Chấm lại (kèm nhận xét AI) cho tất cả người đang chờ duyệt"):
+        with st.status("AI đang chấm…", expanded=True) as s:
+            rescore_waiting(job, st.write)
+            s.update(label="Xong", state="complete", expanded=True)
     if b1.button("🔄 Tìm thêm người", type="primary"):
         with st.status("Đang tìm…", expanded=True) as s:
             do_search(job, st.write, opts)
             s.update(label="Xong", state="complete", expanded=False)
         st.rerun()
 
-    fb = b2.text_input("✏️ Kết quả chưa đúng ý? Gõ yêu cầu rồi Enter",
-                       placeholder="VD: Phải có Kafka. Không lấy outsourcing. Chỉ lấy ở Jakarta.", key=f"fb{jid}")
-    if fb and st.session_state.get(f"fb_done{jid}") != fb:
-        st.session_state[f"fb_done{jid}"] = fb
-        with st.status("Đang chỉnh tiêu chí và tìm lại…", expanded=True) as s:
-            crit = core.refine(job["crit"], fb, job["jd"])
-            store.update_job(jid, crit=crit, history=job["history"] + [fb])
-            job = store.get_job(jid)
-            st.write(f"✅ Tiêu chí mới · Bắt buộc: {', '.join(crit['must'])} · Quốc gia: {', '.join(crit['countries'])}")
-            do_search(job, st.write, opts)
-            s.update(label="Xong", state="complete", expanded=False)
-        st.rerun()
+    b2.caption("💬 Muốn chỉnh gì thì nhắn trợ lý AI ở ô chat cuối trang "
+               "(VD: “bỏ người làm outsourcing, phải có Kafka rồi tìm thêm”, “duyệt #12 #15”).")
+    chat_panel(job, opts)
 
     # ---------- danh sách chờ duyệt
     df = store.get_cands(jid, stages=["Mới"])
@@ -295,6 +479,7 @@ def page_search():
         "Có kỹ năng": view["skills_hit"], "Chưa thấy": view["skills_miss"], "Nguồn": view["source"],
         "Liên hệ": (view["email"].fillna("") + " " + view["phone"].fillna("")).str.strip(),
         "Mô tả": view["descr"], "id": view["id"]})
+    tbl.insert(3, "#", view["id"].astype(int).values)
     ed = st.data_editor(tbl, hide_index=True, width="stretch", key=f"rev{jid}_{len(df)}_{pretick}",
                         disabled=[c for c in tbl.columns if c not in ("Duyệt", "Bỏ", "Lý do bỏ")],
                         column_config={"Duyệt": st.column_config.CheckboxColumn("✅ Duyệt"),
@@ -438,6 +623,10 @@ def page_settings():
     st.subheader("Kết nối")
     st.dataframe(pd.DataFrame([{"": "✅" if config.has(k) else "—", "Kết nối": n, "Dùng để": d, "Tên key": k}
                                for k, n, d in config.INTEGRATIONS]), hide_index=True, width="stretch")
+    if st.button("🧪 Kiểm tra AI"):
+        with st.spinner("Đang thử gọi Gemini…"):
+            ok, msg = core.ai_status()
+        (st.success if ok else st.error)(msg)
     st.subheader("Mục tiêu & giới hạn")
     a, b, c, d = st.columns(4)
     tw = a.number_input("Hồ sơ gửi KH / job / tuần", 1, 20, int(store.get_setting("target_week")))
